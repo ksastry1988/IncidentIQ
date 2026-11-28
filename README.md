@@ -4,8 +4,8 @@ IncidentIQ is an incident investigation service. It accepts operational alerts,
 persists incident metadata, and is designed to support evidence gathering and
 root-cause analysis. The current application provides configuration, health
 checks, PostgreSQL incident persistence, and simulated log, metrics,
-deployment, and dependency sources. MCP integration for these sources is in
-progress (see below).
+deployment, and dependency sources, exposed to the investigation worker as
+read-only MCP tools (see below).
 
 ## Development
 
@@ -33,10 +33,10 @@ Run the API:
 uvicorn app.main:app_factory --factory --reload
 ```
 
-Run tests:
+Run tests (with coverage; currently ~98%):
 
 ```bash
-pytest
+pytest --cov=app --cov-report=term-missing
 ```
 
 ## Create an incident
@@ -190,7 +190,7 @@ its own acceptance criteria. Update this table as subtasks land.
 | Service/environment authorization and read-only enforcement | #33 | Done |
 | Configurable timeouts and distinct source-error handling | #34 | Done |
 | Sensitive-data redaction and credential isolation | #35 | Done |
-| Worker MCP client integration and end-to-end tests | #36 | Planned |
+| Worker MCP client integration and end-to-end tests | #36 | Done |
 
 ### Adapter interface and result envelope
 
@@ -315,6 +315,44 @@ tool schema, argument, result, or error message carries them: tools accept only
 the documented parameters, and failures return generic messages with details
 logged server-side.
 
+### Worker MCP client and end-to-end flow
+
+`app/worker` is the MCP client the investigation worker uses.
+`InvestigationToolClient` connects to the MCP server (by default it launches
+`python -m app.investigation_tools.server` as a stdio subprocess; tests pass
+an in-process `create_server(registry)`):
+
+```python
+async with InvestigationToolClient() as client:
+    result = await client.investigate("payments", "production", start, end)
+    result.envelopes["deployments"].items   # ResultEnvelope per tool, with `source`
+    result.errors                           # per-tool ToolCallError
+```
+
+Flow: the client calls `logs`, `metrics`, `deployments`, and `dependencies`
+(also available individually) -> the server authorizes the service and
+environment, validates and bounds the query, queries the source under the
+timeout, and redacts the result -> the client returns a parsed `ResultEnvelope`
+(`source`, `tool`, `items`, `truncated`, `redacted`, ...) ready for evidence
+normalization. Error results raise `ToolCallError` with `error` set to
+`timeout`, `source_error`, `access_denied`, `validation_error`, or `tool_error`
+(plus `source`, `field`, and `validation_errors` when present); an empty success
+is a normal envelope with `items: []`. `investigate` runs all four tools
+concurrently and collects failures in `errors`, so one failing tool does not hide
+the others.
+
+Try the payments deployment-regression scenario from the command line (exit
+code is non-zero if any tool failed):
+
+```bash
+python -m app.worker --service payments --environment production \
+  --start 2026-11-17T11:00:00Z --end 2026-11-17T13:00:00Z
+```
+
+End-to-end tests (`tests/test_worker_client.py`) run this scenario against all
+four tools in-process and over a real stdio subprocess, and check authorization,
+timeout, source-error, and redaction behaviour through the client.
+
 ## Run with Docker
 
 Build and start the API and PostgreSQL database:
@@ -328,13 +366,23 @@ automatically before the API starts. Stop the containers with `Ctrl+C`; remove
 the containers while retaining database data with `docker compose down`. To
 also delete the persisted database data, run `docker compose down --volumes`.
 
-To run the tests in a container using the application image:
+The Dockerfile has a `runtime` stage (the default) and a `test` stage that adds
+dev dependencies and the tests. Run the test suite with coverage in a container:
 
 ```bash
-docker build -t incidentiq-test .
-docker run --rm -v "$PWD/tests:/app/tests:ro" incidentiq-test \
-  sh -c 'pip install ".[dev]" && pytest'
+docker build --target test -t incidentiq-test .
+docker run --rm incidentiq-test
 ```
+
+With Docker Compose, optional one-shot services are enabled by profile:
+
+```bash
+docker compose --profile test run --rm test                      # tests + coverage
+docker compose --profile investigate run --rm --no-deps investigate  # payments scenario via MCP
+```
+
+The `investigate` service runs `python -m app.worker`, which starts the MCP
+server as a subprocess inside the container; no extra port or database is needed.
 
 ## Configuration
 
