@@ -14,7 +14,9 @@ services:
       - postgres_data:/var/lib/postgresql/data
 
   app:
-    build: .
+    build:
+      context: .
+      target: runtime
     environment:
       INCIDENTIQ_DATABASE_URL: postgresql+psycopg://incidentiq:incidentiq@db:5432/incidentiq
       INCIDENTIQ_ENVIRONMENT: development
@@ -24,6 +26,20 @@ services:
         condition: service_healthy
     ports:
       - "8000:8000"
+
+  # Optional one-shot services, started with `--profile`.
+  test:
+    profiles: ["test"]
+    build:
+      context: .
+      target: test
+
+  investigate:
+    profiles: ["investigate"]
+    build:
+      context: .
+      target: runtime
+    command: python -m app.worker
 
 volumes:
   postgres_data:
