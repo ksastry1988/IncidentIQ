@@ -365,6 +365,8 @@ The API is available at <http://localhost:8000>. The database schema is applied
 automatically before the API starts. Stop the containers with `Ctrl+C`; remove
 the containers while retaining database data with `docker compose down`. To
 also delete the persisted database data, run `docker compose down --volumes`.
+The separate worker service continuously claims queued investigations and
+persists tool evidence and execution status.
 
 The Dockerfile has a `runtime` stage (the default) and a `test` stage that adds
 dev dependencies and the tests. Run the test suite with coverage in a container:
@@ -381,8 +383,9 @@ docker compose --profile test run --rm test                      # tests + cover
 docker compose --profile investigate run --rm --no-deps investigate  # payments scenario via MCP
 ```
 
-The `investigate` service runs `python -m app.worker`, which starts the MCP
-server as a subprocess inside the container; no extra port or database is needed.
+The `investigate` profile runs the standalone MCP query example. The production
+`worker` service instead runs `python -m app.worker --queue` against the shared
+database and starts the MCP server as a subprocess for each queued investigation.
 
 ## Configuration
 

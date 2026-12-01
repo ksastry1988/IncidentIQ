@@ -159,12 +159,20 @@ def test_migration_creates_and_drops_investigation_tables(tmp_path):
 
     engine = create_engine(f"sqlite:///{tmp_path / 'migration.db'}")
     config = Config("alembic.ini")
-    tables = {"investigations", "investigation_transitions", "tool_executions"}
+    tables = {
+        "investigations",
+        "investigation_transitions",
+        "tool_executions",
+        "investigation_queue",
+    }
     with engine.connect() as connection:
         config.attributes["connection"] = connection
         command.upgrade(config, "head")
         inspector = inspect(connection)
         assert tables <= set(inspector.get_table_names())
+        assert "claim_token" in {
+            column["name"] for column in inspector.get_columns("investigation_queue")
+        }
         assert any(
             c["name"] == "uq_investigations_idempotency_key"
             for c in inspector.get_unique_constraints("investigations")

@@ -27,6 +27,20 @@ services:
     ports:
       - "8000:8000"
 
+  worker:
+    build:
+      context: .
+      target: runtime
+    environment:
+      INCIDENTIQ_DATABASE_URL: ******db:5432/incidentiq
+      INCIDENTIQ_ENVIRONMENT: development
+    command: python -m app.worker --queue
+    depends_on:
+      db:
+        condition: service_healthy
+      app:
+        condition: service_started
+
   # Optional one-shot services, started with `--profile`.
   test:
     profiles: ["test"]
