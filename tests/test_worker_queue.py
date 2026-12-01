@@ -1,0 +1,150 @@
+from datetime import datetime, timedelta, timezone
+from uuid import UUID
+
+import pytest
+
+from app.db.models import InvestigationQueueRecord
+from app.investigations.queue import InvestigationQueue
+from app.investigations.repository import InvestigationRepository
+from app.investigations.state import InvestigationState
+from app.worker.client import ToolCallError
+from app.worker.runner import process_claim
+from tests.test_incident_api import api_client, incident_payload  # noqa: F401
+
+
+class FakeEnvelope:
+    def model_dump(self, mode):
+        return {"status": "ok", "items": []}
+
+
+class FakeClient:
+    def __init__(self, calls, fail_metrics):
+        self.calls = calls
+        self.fail_metrics = fail_metrics
+
+    async def __aenter__(self):
+        return self
+
+    async def __aexit__(self, *exc):
+        return None
+
+    async def logs(self, **arguments):
+        return await self._call("logs", arguments)
+
+    async def metrics(self, **arguments):
+        return await self._call("metrics", arguments)
+
+    async def deployments(self, **arguments):
+        return await self._call("deployments", arguments)
+
+    async def dependencies(self, **arguments):
+        return await self._call("dependencies", arguments)
+
+    async def _call(self, tool, arguments):
+        self.calls.append((tool, arguments))
+        if tool == "metrics" and self.fail_metrics[0]:
+            self.fail_metrics[0] = False
+            raise RuntimeError("simulated worker crash")
+        return FakeEnvelope()
+
+
+class TransientFailureClient(FakeClient):
+    async def metrics(self, **arguments):
+        self.calls.append(("metrics", arguments))
+        if self.fail_metrics[0]:
+            self.fail_metrics[0] -= 1
+            raise ToolCallError("metrics", "source_error")
+        return FakeEnvelope()
+
+
+@pytest.fixture
+def incident_id(api_client, incident_payload):
+    client, _ = api_client
+    response = client.post(
+        "/api/v1/incidents",
+        json=incident_payload,
+        headers={"Idempotency-Key": "worker-test-incident"},
+    )
+    return response.json()["incident_id"]
+
+
+@pytest.mark.asyncio
+async def test_worker_resumes_after_expired_claim_without_repeating_evidence(
+    api_client, incident_id
+):
+    client, session_factory = api_client
+    response = client.post(
+        f"/api/v1/incidents/{incident_id}/investigations",
+        headers={"Idempotency-Key": "worker-resume"},
+    )
+    investigation_id = UUID(response.json()["investigation_id"])
+    calls = []
+    fail_metrics = [True]
+    client_factory = lambda: FakeClient(calls, fail_metrics)
+
+    with session_factory() as session:
+        queue = InvestigationQueue(session)
+        claim = queue.claim_next()
+
+    with pytest.raises(RuntimeError, match="simulated worker crash"):
+        await process_claim(session_factory, claim, client_factory)
+
+    with session_factory() as session:
+        record = session.query(InvestigationQueueRecord).one()
+        record.claimed_at = datetime.now(timezone.utc) - timedelta(seconds=10)
+        session.commit()
+        retry = InvestigationQueue(session).claim_next(lease_seconds=1)
+
+    await process_claim(session_factory, retry, client_factory)
+
+    with session_factory() as session:
+        repository = InvestigationRepository(session)
+        investigation = repository.get(investigation_id)
+        executions = repository.list_tool_executions(investigation_id)
+        assert investigation.state is InvestigationState.REPORT_READY
+        assert investigation.tool_call_count == 4
+        assert [execution.tool_name for execution in executions] == [
+            "logs",
+            "metrics",
+            "deployments",
+            "dependencies",
+        ]
+        assert [tool for tool, _ in calls].count("logs") == 1
+        assert InvestigationQueue(session).acknowledge(retry) is True
+        assert InvestigationQueue(session).is_queued(investigation_id) is False
+
+
+@pytest.mark.asyncio
+async def test_worker_retries_transient_tool_errors(api_client, incident_id):
+    client, session_factory = api_client
+    response = client.post(
+        f"/api/v1/incidents/{incident_id}/investigations",
+        headers={"Idempotency-Key": "worker-retry"},
+    )
+    investigation_id = UUID(response.json()["investigation_id"])
+    calls = []
+    failures_remaining = [2]
+
+    def client_factory():
+        return TransientFailureClient(calls, failures_remaining)
+
+    with session_factory() as session:
+        claim = InvestigationQueue(session).claim_next()
+
+    await process_claim(session_factory, claim, client_factory)
+
+    with session_factory() as session:
+        repository = InvestigationRepository(session)
+        investigation = repository.get(investigation_id)
+        metrics = [
+            execution
+            for execution in repository.list_tool_executions(investigation_id)
+            if execution.tool_name == "metrics"
+        ]
+    assert investigation.state is InvestigationState.REPORT_READY
+    assert [execution.attempt for execution in metrics] == [1, 2, 3]
+    assert [execution.status for execution in metrics] == [
+        "FAILED",
+        "FAILED",
+        "SUCCEEDED",
+    ]

@@ -1,7 +1,8 @@
-from datetime import datetime, timezone
-from uuid import UUID
+from dataclasses import dataclass
+from datetime import datetime, timedelta, timezone
+from uuid import UUID, uuid4
 
-from sqlalchemy import select, update
+from sqlalchemy import delete, select, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
@@ -9,6 +10,13 @@ from app.db.models import InvestigationQueueRecord
 
 PENDING = "PENDING"
 CLAIMED = "CLAIMED"
+DEFAULT_LEASE_SECONDS = 120
+
+
+@dataclass(frozen=True)
+class QueueClaim:
+    investigation_id: UUID
+    token: UUID
 
 
 class InvestigationQueue:
@@ -31,8 +39,23 @@ class InvestigationQueue:
             return False
         return True
 
-    def claim_next(self) -> UUID | None:
-        """Atomically claim the oldest pending message for a worker."""
+    def claim_next(
+        self, lease_seconds: int = DEFAULT_LEASE_SECONDS
+    ) -> QueueClaim | None:
+        """Claim pending work or reclaim a claim whose lease has expired."""
+        if lease_seconds <= 0:
+            raise ValueError("lease_seconds must be positive")
+        now = datetime.now(timezone.utc)
+        self._session.execute(
+            update(InvestigationQueueRecord)
+            .where(
+                InvestigationQueueRecord.status == CLAIMED,
+                InvestigationQueueRecord.claimed_at
+                < now - timedelta(seconds=lease_seconds),
+            )
+            .values(status=PENDING, claimed_at=None, claim_token=None)
+        )
+        self._session.commit()
         while True:
             row = self._session.execute(
                 select(
@@ -45,17 +68,42 @@ class InvestigationQueue:
             ).first()
             if row is None:
                 return None
+            token = uuid4()
             result = self._session.execute(
                 update(InvestigationQueueRecord)
                 .where(
                     InvestigationQueueRecord.id == row.id,
                     InvestigationQueueRecord.status == PENDING,
                 )
-                .values(status=CLAIMED, claimed_at=datetime.now(timezone.utc))
+                .values(status=CLAIMED, claimed_at=now, claim_token=token)
             )
             self._session.commit()
             if result.rowcount == 1:
-                return row.investigation_id
+                return QueueClaim(row.investigation_id, token)
+
+    def renew(self, claim: QueueClaim) -> bool:
+        result = self._session.execute(
+            update(InvestigationQueueRecord)
+            .where(
+                InvestigationQueueRecord.investigation_id == claim.investigation_id,
+                InvestigationQueueRecord.status == CLAIMED,
+                InvestigationQueueRecord.claim_token == claim.token,
+            )
+            .values(claimed_at=datetime.now(timezone.utc))
+        )
+        self._session.commit()
+        return result.rowcount == 1
+
+    def acknowledge(self, claim: QueueClaim) -> bool:
+        result = self._session.execute(
+            delete(InvestigationQueueRecord).where(
+                InvestigationQueueRecord.investigation_id == claim.investigation_id,
+                InvestigationQueueRecord.status == CLAIMED,
+                InvestigationQueueRecord.claim_token == claim.token,
+            )
+        )
+        self._session.commit()
+        return result.rowcount == 1
 
     def is_queued(self, investigation_id: UUID) -> bool:
         return (

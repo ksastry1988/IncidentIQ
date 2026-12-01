@@ -1,4 +1,5 @@
-from uuid import uuid4
+from datetime import datetime, timedelta, timezone
+from uuid import UUID, uuid4
 
 import pytest
 
@@ -149,6 +150,32 @@ def test_enqueue_is_idempotent_and_claim_is_exclusive(api_client, incident_id):
     with session_factory() as session:
         queue = InvestigationQueue(session)
         assert queue.enqueue(investigation_id) is False
-        assert queue.claim_next() == investigation_id
+        claim = queue.claim_next()
+        assert claim.investigation_id == investigation_id
         assert queue.claim_next() is None
         assert queue.enqueue(investigation_id) is False
+
+
+def test_expired_claim_is_reclaimed_and_old_owner_cannot_ack(
+    api_client, incident_id
+):
+    client, session_factory = api_client
+    investigation_id = UUID(
+        start(client, incident_id, "lease").json()["investigation_id"]
+    )
+    with session_factory() as session:
+        queue = InvestigationQueue(session)
+        first_claim = queue.claim_next()
+        assert queue.claim_next(lease_seconds=1) is None
+        record = session.query(InvestigationQueueRecord).one()
+        record.claimed_at = datetime.now(timezone.utc) - timedelta(seconds=10)
+        session.commit()
+
+        second_claim = queue.claim_next(lease_seconds=1)
+
+        assert second_claim.investigation_id == investigation_id
+        assert second_claim.token != first_claim.token
+        assert queue.acknowledge(first_claim) is False
+        assert queue.renew(second_claim) is True
+        assert queue.acknowledge(second_claim) is True
+        assert queue.is_queued(investigation_id) is False
