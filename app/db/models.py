@@ -172,3 +172,22 @@ class ToolExecutionRecord(Base):
             created_at=self.created_at,
             completed_at=self.completed_at,
         )
+
+
+class InvestigationQueueRecord(Base):
+    __tablename__ = "investigation_queue"
+
+    id: Mapped[UUID] = mapped_column(Uuid(as_uuid=True), primary_key=True, default=uuid4)
+    investigation_id: Mapped[UUID] = mapped_column(
+        Uuid(as_uuid=True),
+        ForeignKey("investigations.id"),
+        nullable=False,
+        unique=True,
+    )
+    status: Mapped[str] = mapped_column(String(20), nullable=False, default="PENDING")
+    enqueued_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, default=_utcnow
+    )
+    claimed_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
