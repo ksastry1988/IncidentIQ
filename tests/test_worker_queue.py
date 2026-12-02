@@ -8,6 +8,7 @@ from app.investigations.queue import InvestigationQueue
 from app.investigations.repository import InvestigationRepository
 from app.investigations.state import InvestigationState
 from app.worker.client import ToolCallError
+from app.worker.executor import ToolExecutionPolicy
 from app.worker.runner import process_claim
 from tests.test_incident_api import api_client, incident_payload  # noqa: F401
 
@@ -131,7 +132,10 @@ async def test_worker_retries_transient_tool_errors(api_client, incident_id):
     with session_factory() as session:
         claim = InvestigationQueue(session).claim_next()
 
-    await process_claim(session_factory, claim, client_factory)
+    await process_claim(
+        session_factory, claim, client_factory,
+        ToolExecutionPolicy(base_delay_seconds=0.001),
+    )
 
     with session_factory() as session:
         repository = InvestigationRepository(session)
