@@ -7,12 +7,12 @@ from app.worker.executor import ToolExecutionPolicy, execute_tool
 FAST = ToolExecutionPolicy(base_delay_seconds=0.001, default_timeout_seconds=0.05)
 
 
-def _flaky(failures, error="source_error"):
+def _failing_call(failures_before_success, error="source_error"):
     state = {"calls": 0}
 
     async def call():
         state["calls"] += 1
-        if state["calls"] <= failures:
+        if state["calls"] <= failures_before_success:
             raise ToolCallError("logs", error)
         return "ok"
 
@@ -21,7 +21,7 @@ def _flaky(failures, error="source_error"):
 
 @pytest.mark.asyncio
 async def test_transient_failure_is_retried_and_every_attempt_recorded():
-    call, state = _flaky(2)
+    call, state = _failing_call(2)
     records = []
     outcome = await execute_tool(
         "logs", call, FAST, record=lambda *a: records.append(a)
@@ -33,7 +33,7 @@ async def test_transient_failure_is_retried_and_every_attempt_recorded():
 
 @pytest.mark.asyncio
 async def test_persistent_failure_stops_at_max_attempts_without_raising():
-    call, state = _flaky(99)
+    call, state = _failing_call(99)
     outcome = await execute_tool("logs", call, FAST)
     assert not outcome.succeeded and outcome.error == "source_error"
     assert state["calls"] == FAST.max_attempts
@@ -41,7 +41,7 @@ async def test_persistent_failure_stops_at_max_attempts_without_raising():
 
 @pytest.mark.asyncio
 async def test_non_retryable_failure_is_not_retried():
-    call, state = _flaky(99, "access_denied")
+    call, state = _failing_call(99, "access_denied")
     outcome = await execute_tool("logs", call, FAST)
     assert outcome.error == "access_denied" and state["calls"] == 1
 
