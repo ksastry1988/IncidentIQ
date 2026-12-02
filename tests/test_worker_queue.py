@@ -1,13 +1,15 @@
 from datetime import datetime, timedelta, timezone
+from unittest.mock import AsyncMock
 from uuid import UUID
 
 import pytest
+from mcp import types
 
 from app.db.models import InvestigationQueueRecord
 from app.investigations.queue import InvestigationQueue
 from app.investigations.repository import InvestigationRepository
 from app.investigations.state import InvestigationState
-from app.worker.client import ToolCallError
+from app.worker.client import InvestigationToolClient, ToolCallError
 from app.worker.executor import ToolExecutionPolicy
 from app.worker.runner import process_claim
 from tests.test_incident_api import api_client, incident_payload  # noqa: F401
@@ -152,3 +154,58 @@ async def test_worker_retries_transient_tool_errors(api_client, incident_id):
         "FAILED",
         "SUCCEEDED",
     ]
+
+
+@pytest.mark.asyncio
+async def test_worker_records_client_failures_and_continues(api_client, incident_id):
+    client, session_factory = api_client
+    response = client.post(
+        f"/api/v1/incidents/{incident_id}/investigations",
+        headers={"Idempotency-Key": "worker-client-failures"},
+    )
+    investigation_id = UUID(response.json()["investigation_id"])
+    calls = []
+
+    async def call_tool(name, arguments):
+        calls.append(name)
+        if name == "logs":
+            return types.CallToolResult(content=[], structured_content={})
+        if name == "metrics":
+            raise ConnectionError("disconnected")
+        return types.CallToolResult(content=[], structured_content={
+            "source": name, "tool": name, "service": arguments["service"],
+            "environment": arguments["environment"], "query": {},
+            "items": [], "truncated": False,
+        })
+
+    class Client(InvestigationToolClient):
+        async def __aenter__(self):
+            self._client = AsyncMock()
+            self._client.call_tool.side_effect = call_tool
+            return self
+
+        async def __aexit__(self, *exc):
+            self._client = None
+
+    with session_factory() as session:
+        claim = InvestigationQueue(session).claim_next()
+
+    policy = ToolExecutionPolicy(max_attempts=2, base_delay_seconds=0.001)
+    await process_claim(session_factory, claim, Client, policy)
+    await process_claim(session_factory, claim, Client, policy)
+
+    with session_factory() as session:
+        repository = InvestigationRepository(session)
+        investigation = repository.get(investigation_id)
+        executions = repository.list_tool_executions(investigation_id)
+        assert investigation.state is InvestigationState.PARTIAL_FAILURE
+        assert investigation.tool_call_count == 6
+        assert [(e.tool_name, e.attempt, e.error) for e in executions] == [
+            ("logs", 1, "validation_error"),
+            ("metrics", 1, "tool_error"),
+            ("metrics", 2, "tool_error"),
+            ("deployments", 1, None),
+            ("dependencies", 1, None),
+            ("logs", 2, "validation_error"),
+        ]
+    assert calls == ["logs", "metrics", "metrics", "deployments", "dependencies", "logs"]

@@ -1,3 +1,5 @@
+import asyncio
+
 import anyio
 import pytest
 
@@ -64,3 +66,19 @@ async def test_per_tool_timeout_is_enforced_and_retried():
 def test_backoff_is_exponential_and_capped():
     policy = ToolExecutionPolicy(base_delay_seconds=1, max_delay_seconds=3)
     assert [policy.delay_after(n) for n in (1, 2, 3, 4)] == [1, 2, 3, 3]
+
+
+@pytest.mark.asyncio
+async def test_cancellation_and_recording_failures_propagate():
+    async def cancelled():
+        raise asyncio.CancelledError()
+
+    with pytest.raises(asyncio.CancelledError):
+        await execute_tool("logs", cancelled, FAST)
+
+    def record(*args):
+        raise OSError("database unavailable")
+
+    call, _ = _failing_call(1)
+    with pytest.raises(OSError, match="database unavailable"):
+        await execute_tool("logs", call, FAST, record=record)

@@ -367,6 +367,8 @@ The queue worker runs each tool through `app/worker/executor.py`
   tool with `timeouts={"logs": 5}`). An exceeded timeout counts as `timeout`.
 - **Isolation:** a tool that keeps failing is recorded `FAILED` and the
   remaining tools still run; the investigation then moves to `PARTIAL_FAILURE`.
+  Transport and MCP connection failures are retried as `tool_error`, while
+  malformed responses and non-transient protocol errors fail without retries.
 - **Persistence and retention:** every attempt is stored as a `tool_executions`
   row (attempt number, status, result or error). Successful evidence is kept and
   skipped when a `PARTIAL_FAILURE` or `RETRYING` investigation is resumed, so

@@ -10,7 +10,9 @@ from datetime import datetime
 from typing import Any
 
 import anyio
-from mcp import Client, StdioServerParameters, types
+import httpx2
+from mcp import Client, MCPError, StdioServerParameters, types
+from pydantic import ValidationError
 
 from app.investigation_tools.schemas import ResultEnvelope, ToolName
 
@@ -78,7 +80,32 @@ class InvestigationToolClient:
 
     async def call(self, tool: str, arguments: dict[str, Any]) -> ResultEnvelope:
         """Call a tool; raise `ToolCallError` for error results."""
-        result = await self._require().call_tool(tool, arguments)
+        client = self._require()
+        try:
+            result = await client.call_tool(tool, arguments)
+        except MCPError as exc:
+            if exc.code == types.REQUEST_TIMEOUT:
+                error = "timeout"
+            elif exc.code in (types.CONNECTION_CLOSED, types.INTERNAL_ERROR):
+                error = "tool_error"
+            else:
+                error = "protocol_error"
+            raise ToolCallError(tool, error) from exc
+        except (TimeoutError, httpx2.TimeoutException) as exc:
+            raise ToolCallError(tool, "timeout") from exc
+        except (OSError, anyio.BrokenResourceError, anyio.ClosedResourceError,
+                anyio.EndOfStream, httpx2.TransportError) as exc:
+            raise ToolCallError(tool, "tool_error") from exc
+        except ValidationError as exc:
+            raise ToolCallError(tool, "validation_error") from exc
+        except RuntimeError as exc:
+            if not str(exc).startswith((
+                f"Tool {tool} has an output schema but did not return structured content",
+                f"Invalid schema for tool {tool}:",
+                f"Invalid structured content returned by tool {tool}:",
+            )):
+                raise
+            raise ToolCallError(tool, "validation_error") from exc
         data = result.structured_content or {}
         if result.is_error:
             text = next((c.text for c in result.content if isinstance(c, types.TextContent)), "")
@@ -90,7 +117,10 @@ class InvestigationToolClient:
                 message=text,
                 validation_errors=data.get("validation_errors"),
             )
-        return ResultEnvelope.model_validate(data)
+        try:
+            return ResultEnvelope.model_validate(data)
+        except ValidationError as exc:
+            raise ToolCallError(tool, "validation_error") from exc
 
     async def logs(
         self,

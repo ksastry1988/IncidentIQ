@@ -3,9 +3,13 @@ import json
 import sys
 import time
 from datetime import datetime, timezone
+from unittest.mock import AsyncMock
 
+import anyio
+import httpx2
 import pytest
-from mcp import StdioServerParameters
+from mcp import MCPError, StdioServerParameters, types
+from pydantic import ValidationError
 
 from app.investigation_tools import ToolRegistry
 from app.investigation_tools.access import AccessPolicy
@@ -16,6 +20,7 @@ from app.investigation_tools.adapters import (
     MetricsAdapter,
 )
 from app.investigation_tools.redaction import Redactor
+from app.investigation_tools.schemas import ResultEnvelope
 from app.investigation_tools.server import create_server
 from app.worker import InvestigationToolClient, ToolCallError
 
@@ -154,6 +159,60 @@ async def test_redaction_is_visible_through_client():
 async def test_client_requires_context_manager():
     with pytest.raises(RuntimeError):
         await InvestigationToolClient(create_server()).dependencies("payments", "production")
+
+
+@pytest.mark.parametrize(
+    ("failure", "error"),
+    [
+        (ConnectionError("disconnected"), "tool_error"),
+        (anyio.EndOfStream(), "tool_error"),
+        (httpx2.ConnectError("disconnected"), "tool_error"),
+        (httpx2.ReadTimeout("timed out"), "timeout"),
+        (MCPError(types.CONNECTION_CLOSED, "disconnected"), "tool_error"),
+        (MCPError(types.INTERNAL_ERROR, "server failure"), "tool_error"),
+        (MCPError(types.REQUEST_TIMEOUT, "timed out"), "timeout"),
+        (MCPError(types.INVALID_PARAMS, "bad request"), "protocol_error"),
+        (RuntimeError("Invalid structured content returned by tool logs: invalid"), "validation_error"),
+    ],
+)
+async def test_client_normalizes_expected_call_failures(failure, error):
+    client = InvestigationToolClient()
+    client._client = AsyncMock()
+    client._client.call_tool.side_effect = failure
+    with pytest.raises(ToolCallError) as exc:
+        await client.call("logs", {})
+    assert exc.value.error == error
+    assert exc.value.message == ""
+
+
+async def test_client_normalizes_invalid_response():
+    client = InvestigationToolClient()
+    client._client = AsyncMock()
+    client._client.call_tool.return_value = types.CallToolResult(
+        content=[], structured_content={"source": "logs"}
+    )
+    with pytest.raises(ToolCallError) as exc:
+        await client.call("logs", {})
+    assert exc.value.error == "validation_error"
+
+
+async def test_client_normalizes_protocol_response_validation_error():
+    client = InvestigationToolClient()
+    client._client = AsyncMock()
+    with pytest.raises(ValidationError) as validation:
+        ResultEnvelope.model_validate({})
+    client._client.call_tool.side_effect = validation.value
+    with pytest.raises(ToolCallError) as exc:
+        await client.call("logs", {})
+    assert exc.value.error == "validation_error"
+
+
+async def test_client_does_not_hide_programming_errors():
+    client = InvestigationToolClient()
+    client._client = AsyncMock()
+    client._client.call_tool.side_effect = RuntimeError("programming error")
+    with pytest.raises(RuntimeError, match="programming error"):
+        await client.call("logs", {})
 
 
 def test_cli_prints_envelopes_for_payments_scenario(capsys):
