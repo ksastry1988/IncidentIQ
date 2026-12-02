@@ -353,6 +353,27 @@ End-to-end tests (`tests/test_worker_client.py`) run this scenario against all
 four tools in-process and over a real stdio subprocess, and check authorization,
 timeout, source-error, and redaction behaviour through the client.
 
+### Resilient tool execution
+
+The queue worker runs each tool through `app/worker/executor.py`
+(`execute_tool` with a `ToolExecutionPolicy`):
+
+- **Retries with backoff:** `timeout`, `source_error`, and `tool_error` are
+  transient and retried with exponential backoff (1s, 2s, ... capped at 30s) up
+  to `max_attempts` (default 3). Other errors (`access_denied`,
+  `validation_error`) fail immediately.
+- **Per-tool timeout:** each attempt is bounded (default 15s, above the server's
+  10s so the server's own `timeout` result normally arrives first; override per
+  tool with `timeouts={"logs": 5}`). An exceeded timeout counts as `timeout`.
+- **Isolation:** a tool that keeps failing is recorded `FAILED` and the
+  remaining tools still run; the investigation then moves to `PARTIAL_FAILURE`.
+  Transport and MCP connection failures are retried as `tool_error`, while
+  malformed responses and non-transient protocol errors fail without retries.
+- **Persistence and retention:** every attempt is stored as a `tool_executions`
+  row (attempt number, status, result or error). Successful evidence is kept and
+  skipped when a `PARTIAL_FAILURE` or `RETRYING` investigation is resumed, so
+  only failed tools are re-run for partial reports or RCA retries.
+
 ## Run with Docker
 
 Build and start the API and PostgreSQL database:

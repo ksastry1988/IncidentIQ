@@ -13,7 +13,8 @@ from app.incidents.repository import IncidentRepository
 from app.investigations.queue import DEFAULT_LEASE_SECONDS, InvestigationQueue, QueueClaim
 from app.investigations.repository import InvestigationRepository
 from app.investigations.state import InvestigationState as State
-from app.worker.client import InvestigationToolClient, ToolCallError
+from app.worker.client import InvestigationToolClient
+from app.worker.executor import ToolExecutionPolicy, execute_tool
 
 logger = logging.getLogger(__name__)
 _POLL_INTERVAL_SECONDS = 1
@@ -21,15 +22,15 @@ _HEARTBEAT_INTERVAL_SECONDS = DEFAULT_LEASE_SECONDS / 3
 _WINDOW = timedelta(hours=1)
 _TOOL_NAMES = ("logs", "metrics", "deployments", "dependencies")
 _SUCCESS_STATUSES = {"SUCCEEDED", "SUCCESS"}
-_RETRYABLE_ERRORS = {"timeout", "source_error", "tool_error"}
-_MAX_TOOL_ATTEMPTS = 3
 
 
 async def process_claim(
     session_factory: sessionmaker[Session],
     claim: QueueClaim,
     client_factory: Callable[[], Any] = InvestigationToolClient,
+    policy: ToolExecutionPolicy = ToolExecutionPolicy(),
 ) -> None:
+    max_attempts = policy.max_attempts
     with session_factory() as session:
         repository = InvestigationRepository(session)
         investigation = repository.get(claim.investigation_id)
@@ -59,7 +60,7 @@ async def process_claim(
             name
             for name, execution in latest_execution.items()
             if execution.status not in _SUCCESS_STATUSES
-            and attempts[name] > _MAX_TOOL_ATTEMPTS
+            and attempts[name] > max_attempts
         )
         state = investigation.state
         if state is State.INITIALIZED:
@@ -90,38 +91,33 @@ async def process_claim(
             }
             if name != "dependencies":
                 arguments.update(start=start.isoformat(), end=end.isoformat())
-            attempt = attempts[name]
-            while attempt <= _MAX_TOOL_ATTEMPTS:
-                try:
-                    envelope = await getattr(client, name)(**arguments)
-                except ToolCallError as exc:
-                    result = None
-                    status = "FAILED"
-                    error = exc.error
-                    retry = error in _RETRYABLE_ERRORS and attempt < _MAX_TOOL_ATTEMPTS
-                else:
-                    result = envelope.model_dump(mode="json")
-                    status = "SUCCEEDED"
-                    error = None
-                    retry = False
+
+            def record(
+                attempt: int, envelope: Any, error: str | None, name: str = name,
+                arguments: dict[str, Any] = arguments,
+            ) -> None:
                 with session_factory() as session:
                     repository = InvestigationRepository(session)
                     repository.record_tool_execution(
                         claim.investigation_id,
                         name,
                         arguments,
-                        status,
+                        "FAILED" if error else "SUCCEEDED",
                         attempt=attempt,
-                        result=result,
+                        result=None if error else envelope.model_dump(mode="json"),
                         error=error,
                     )
                     repository.add_usage(
                         claim.investigation_id, steps=1, tool_calls=1
                     )
-                if not retry:
-                    break
-                attempt += 1
-                await anyio.sleep(1)
+
+            await execute_tool(
+                name,
+                lambda name=name, arguments=arguments: getattr(client, name)(**arguments),
+                policy,
+                first_attempt=attempts[name],
+                record=record,
+            )
 
     with session_factory() as session:
         repository = InvestigationRepository(session)
