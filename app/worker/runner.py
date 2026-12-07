@@ -11,7 +11,10 @@ from app.config import get_settings
 from app.db.session import create_database_engine, create_session_factory
 from app.incidents.repository import IncidentRepository
 from app.investigations.queue import DEFAULT_LEASE_SECONDS, InvestigationQueue, QueueClaim
-from app.investigations.repository import InvestigationRepository
+from app.investigations.repository import (
+    InvestigationRepository,
+    ResourceLimitExceeded,
+)
 from app.investigations.state import InvestigationState as State
 from app.worker.client import InvestigationToolClient
 from app.worker.executor import ToolExecutionPolicy, execute_tool
@@ -64,15 +67,18 @@ async def process_claim(
         )
         state = investigation.state
         if state is State.INITIALIZED:
-            repository.transition(investigation.id, State.PLANNING)
+            if not _enter_step(repository, investigation.id, State.PLANNING):
+                return
             state = State.PLANNING
         if state is State.PLANNING:
-            repository.transition(investigation.id, State.EVIDENCE_RETRIEVAL)
+            if not _enter_step(repository, investigation.id, State.EVIDENCE_RETRIEVAL):
+                return
             state = State.EVIDENCE_RETRIEVAL
         elif state in (State.RETRYING, State.PARTIAL_FAILURE):
             if state is State.PARTIAL_FAILURE:
                 repository.transition(investigation.id, State.RETRYING)
-            repository.transition(investigation.id, State.EVIDENCE_RETRIEVAL)
+            if not _enter_step(repository, investigation.id, State.EVIDENCE_RETRIEVAL):
+                return
             state = State.EVIDENCE_RETRIEVAL
         elif state in (State.REPORT_READY, State.FAILED):
             return
@@ -107,17 +113,31 @@ async def process_claim(
                         result=None if error else envelope.model_dump(mode="json"),
                         error=error,
                     )
-                    repository.add_usage(
-                        claim.investigation_id, steps=1, tool_calls=1
+
+            def reserve_attempt() -> float:
+                with session_factory() as session:
+                    return InvestigationRepository(session).reserve_tool_attempt(
+                        claim.investigation_id
                     )
 
-            await execute_tool(
-                name,
-                lambda name=name, arguments=arguments: getattr(client, name)(**arguments),
-                policy,
-                first_attempt=attempts[name],
-                record=record,
-            )
+            try:
+                await execute_tool(
+                    name,
+                    lambda name=name, arguments=arguments: getattr(client, name)(**arguments),
+                    policy,
+                    first_attempt=attempts[name],
+                    record=record,
+                    before_attempt=reserve_attempt,
+                )
+            except ResourceLimitExceeded as exc:
+                with session_factory() as session:
+                    repository = InvestigationRepository(session)
+                    investigation = repository.get(claim.investigation_id)
+                    if investigation.state not in (State.FAILED, State.REPORT_READY):
+                        repository.transition(
+                            claim.investigation_id, State.FAILED, str(exc)
+                        )
+                return
 
     with session_factory() as session:
         repository = InvestigationRepository(session)
@@ -142,9 +162,13 @@ async def process_claim(
             return
         state = investigation.state
         if state is State.EVIDENCE_RETRIEVAL:
-            state = repository.transition(investigation.id, State.CORRELATION).state
+            if not _enter_step(repository, investigation.id, State.CORRELATION):
+                return
+            state = State.CORRELATION
         if state is State.CORRELATION:
-            state = repository.transition(investigation.id, State.RCA_GENERATION).state
+            if not _enter_step(repository, investigation.id, State.RCA_GENERATION):
+                return
+            state = State.RCA_GENERATION
         if state is State.RCA_GENERATION:
             repository.transition(investigation.id, State.REPORT_READY)
 
@@ -180,6 +204,20 @@ async def _process_with_lease(
         finally:
             task_group.cancel_scope.cancel()
     return _acknowledge(session_factory, claim)
+
+
+def _enter_step(
+    repository: InvestigationRepository,
+    investigation_id: UUID,
+    target: State,
+) -> bool:
+    try:
+        repository.reserve_step(investigation_id)
+    except ResourceLimitExceeded as exc:
+        repository.transition(investigation_id, State.FAILED, str(exc))
+        return False
+    repository.transition(investigation_id, target)
+    return True
 
 
 async def _heartbeat(

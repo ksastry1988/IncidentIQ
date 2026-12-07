@@ -1,3 +1,4 @@
+import asyncio
 from datetime import datetime, timedelta, timezone
 from unittest.mock import AsyncMock
 from uuid import UUID
@@ -105,7 +106,8 @@ async def test_worker_resumes_after_expired_claim_without_repeating_evidence(
         investigation = repository.get(investigation_id)
         executions = repository.list_tool_executions(investigation_id)
         assert investigation.state is InvestigationState.REPORT_READY
-        assert investigation.tool_call_count == 4
+        assert investigation.tool_call_count == 5
+        assert investigation.step_count == 4
         assert [execution.tool_name for execution in executions] == [
             "logs",
             "metrics",
@@ -153,6 +155,93 @@ async def test_worker_retries_transient_tool_errors(api_client, incident_id):
         "FAILED",
         "FAILED",
         "SUCCEEDED",
+    ]
+
+
+@pytest.mark.parametrize(
+    ("budget", "expected_tools", "expected_reason"),
+    [
+        ({"max_steps": 1}, [], "max_steps"),
+        ({"max_tool_calls": 1}, ["logs"], "max_tool_calls"),
+        ({"max_tokens": 1}, [], "max_tokens"),
+        ({"max_duration_seconds": 1}, ["logs"], "max_duration_seconds"),
+    ],
+)
+@pytest.mark.asyncio
+async def test_worker_enforces_each_resource_budget(
+    api_client, incident_id, budget, expected_tools, expected_reason
+):
+    client, session_factory = api_client
+    response = client.post(
+        f"/api/v1/incidents/{incident_id}/investigations",
+        headers={"Idempotency-Key": f"budget-{expected_reason}"},
+        json=budget,
+    )
+    investigation_id = UUID(response.json()["investigation_id"])
+    calls = []
+
+    class Client(FakeClient):
+        async def logs(self, **arguments):
+            if expected_reason == "max_duration_seconds":
+                calls.append(("logs", arguments))
+                await asyncio.sleep(1.05)
+                return FakeEnvelope()
+            return await super().logs(**arguments)
+
+    def client_factory():
+        return Client(calls, [False])
+
+    if expected_reason == "max_tokens":
+        with session_factory() as session:
+            InvestigationRepository(session).add_usage(
+                investigation_id, tokens=1
+            )
+
+    with session_factory() as session:
+        claim = InvestigationQueue(session).claim_next()
+
+    await process_claim(session_factory, claim, client_factory)
+
+    with session_factory() as session:
+        investigation = InvestigationRepository(session).get(investigation_id)
+    assert investigation.state is InvestigationState.FAILED
+    assert expected_reason in investigation.failure_reason
+    assert [tool for tool, _ in calls] == expected_tools
+
+
+@pytest.mark.asyncio
+async def test_worker_checks_tool_call_budget_before_retry(api_client, incident_id):
+    client, session_factory = api_client
+    response = client.post(
+        f"/api/v1/incidents/{incident_id}/investigations",
+        headers={"Idempotency-Key": "budget-before-retry"},
+        json={"max_tool_calls": 2},
+    )
+    investigation_id = UUID(response.json()["investigation_id"])
+    calls = []
+    failures_remaining = [2]
+
+    with session_factory() as session:
+        claim = InvestigationQueue(session).claim_next()
+
+    await process_claim(
+        session_factory,
+        claim,
+        lambda: TransientFailureClient(calls, failures_remaining),
+        ToolExecutionPolicy(base_delay_seconds=0.001),
+    )
+
+    with session_factory() as session:
+        investigation = InvestigationRepository(session).get(investigation_id)
+        executions = InvestigationRepository(session).list_tool_executions(
+            investigation_id
+        )
+    assert investigation.state is InvestigationState.FAILED
+    assert "max_tool_calls" in investigation.failure_reason
+    assert [tool for tool, _ in calls] == ["logs", "metrics"]
+    assert [(item.tool_name, item.attempt) for item in executions] == [
+        ("logs", 1),
+        ("metrics", 1),
     ]
 
 

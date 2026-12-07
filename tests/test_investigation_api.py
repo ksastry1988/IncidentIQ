@@ -19,10 +19,12 @@ def incident_id(api_client, incident_payload):  # noqa: F811
     return response.json()["incident_id"]
 
 
-def start(client, incident_id, key="inv-1"):
+def start(client, incident_id, key="inv-1", budgets=None):
+    arguments = {"headers": {"Idempotency-Key": key}}
+    if budgets is not None:
+        arguments["json"] = budgets
     return client.post(
-        f"/api/v1/incidents/{incident_id}/investigations",
-        headers={"Idempotency-Key": key},
+        f"/api/v1/incidents/{incident_id}/investigations", **arguments
     )
 
 
@@ -74,6 +76,43 @@ def test_same_key_on_different_incidents_is_distinct(
 def test_post_requires_idempotency_key(api_client, incident_id):
     client, _ = api_client
     response = client.post(f"/api/v1/incidents/{incident_id}/investigations")
+    assert response.status_code == 422
+
+
+def test_post_persists_configured_resource_budgets(api_client, incident_id):
+    client, session_factory = api_client
+    budgets = {
+        "max_steps": 7,
+        "max_tool_calls": 9,
+        "max_tokens": 1234,
+        "max_duration_seconds": 45,
+    }
+
+    response = start(client, incident_id, budgets=budgets)
+
+    assert response.status_code == 202
+    investigation_id = UUID(response.json()["investigation_id"])
+    with session_factory() as session:
+        investigation = InvestigationRepository(session).get(investigation_id)
+    assert (
+        investigation.max_steps,
+        investigation.max_tool_calls,
+        investigation.max_tokens,
+        investigation.max_duration_seconds,
+    ) == (7, 9, 1234, 45)
+    execution_state = client.get(
+        f"/api/v1/investigations/{investigation_id}"
+    ).json()["execution_state"]
+    assert {
+        key: execution_state[key]
+        for key in budgets
+    } == budgets
+
+
+def test_post_rejects_nonpositive_resource_budgets(api_client, incident_id):
+    client, _ = api_client
+    response = start(client, incident_id, budgets={"max_steps": 0})
+
     assert response.status_code == 422
 
 
