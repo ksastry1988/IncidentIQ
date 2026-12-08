@@ -2,7 +2,7 @@ from datetime import datetime, timezone
 from typing import Any
 from uuid import UUID
 
-from sqlalchemy import select
+from sqlalchemy import select, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
@@ -158,12 +158,21 @@ class InvestigationRepository:
         record = self._require(investigation_id)
         now = now or datetime.now(timezone.utc)
         self._check_time_and_tokens(record, now)
-        if record.step_count >= record.max_steps:
+        result = self._session.execute(
+            update(InvestigationRecord)
+            .where(
+                InvestigationRecord.id == investigation_id,
+                InvestigationRecord.step_count < InvestigationRecord.max_steps,
+            )
+            .values(
+                step_count=InvestigationRecord.step_count + 1,
+                updated_at=now,
+            )
+        )
+        if result.rowcount != 1:
             raise ResourceLimitExceeded(
                 f"Resource budget exceeded: max_steps ({record.max_steps})"
             )
-        record.step_count += 1
-        record.updated_at = now
         self._session.commit()
         self._session.refresh(record)
         return record.to_investigation()
@@ -175,12 +184,21 @@ class InvestigationRepository:
         record = self._require(investigation_id)
         now = now or datetime.now(timezone.utc)
         remaining_seconds = self._check_time_and_tokens(record, now)
-        if record.tool_call_count >= record.max_tool_calls:
+        result = self._session.execute(
+            update(InvestigationRecord)
+            .where(
+                InvestigationRecord.id == investigation_id,
+                InvestigationRecord.tool_call_count < InvestigationRecord.max_tool_calls,
+            )
+            .values(
+                tool_call_count=InvestigationRecord.tool_call_count + 1,
+                updated_at=now,
+            )
+        )
+        if result.rowcount != 1:
             raise ResourceLimitExceeded(
                 f"Resource budget exceeded: max_tool_calls ({record.max_tool_calls})"
             )
-        record.tool_call_count += 1
-        record.updated_at = now
         self._session.commit()
         self._session.refresh(record)
         return remaining_seconds
