@@ -109,6 +109,12 @@ class InvestigationRepository:
         self._session.refresh(record)
         return record.to_investigation()
 
+    def save_report(self, investigation_id: UUID, report: dict[str, Any]) -> None:
+        record = self._require(investigation_id)
+        record.report = report
+        record.updated_at = datetime.now(timezone.utc)
+        self._session.commit()
+
     def list_transitions(self, investigation_id: UUID) -> list[StateTransition]:
         records = self._session.scalars(
             select(InvestigationTransitionRecord)

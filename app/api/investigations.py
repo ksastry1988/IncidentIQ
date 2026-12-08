@@ -43,6 +43,7 @@ class InvestigationResponse(BaseModel):
     execution_state: dict
     evidence_available: bool
     report_available: bool
+    report: dict | None = None
     failure_reason: str | None
     created_at: datetime
     updated_at: datetime
@@ -135,7 +136,9 @@ def _to_response(
             "max_duration_seconds": investigation.max_duration_seconds,
         },
         evidence_available=evidence_available,
-        report_available=state is InvestigationState.REPORT_READY,
+        report_available=state is InvestigationState.REPORT_READY
+        or investigation.report is not None,
+        report=investigation.report,
         failure_reason=investigation.failure_reason,
         created_at=investigation.created_at,
         updated_at=investigation.updated_at,

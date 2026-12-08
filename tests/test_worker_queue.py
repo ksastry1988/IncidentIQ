@@ -115,6 +115,10 @@ async def test_worker_resumes_after_expired_claim_without_repeating_evidence(
             "dependencies",
         ]
         assert [tool for tool, _ in calls].count("logs") == 1
+        assert investigation.report["partial"] is False
+        assert investigation.report["sources_succeeded"] == [
+            "dependencies", "deployments", "logs", "metrics"
+        ]
         assert InvestigationQueue(session).acknowledge(retry) is True
         assert InvestigationQueue(session).is_queued(investigation_id) is False
 
@@ -150,6 +154,7 @@ async def test_worker_retries_transient_tool_errors(api_client, incident_id):
             if execution.tool_name == "metrics"
         ]
     assert investigation.state is InvestigationState.REPORT_READY
+    assert investigation.report["partial"] is False
     assert [execution.attempt for execution in metrics] == [1, 2, 3]
     assert [execution.status for execution in metrics] == [
         "FAILED",
@@ -387,6 +392,11 @@ async def test_worker_records_client_failures_and_continues(api_client, incident
         investigation = repository.get(investigation_id)
         executions = repository.list_tool_executions(investigation_id)
         assert investigation.state is InvestigationState.PARTIAL_FAILURE
+        assert investigation.report["partial"] is True
+        assert investigation.report["sources_failed"] == {
+            "logs": "validation_error", "metrics": "tool_error"
+        }
+        assert investigation.report["sources_succeeded"] == ["dependencies", "deployments"]
         assert investigation.tool_call_count == 6
         assert [(e.tool_name, e.attempt, e.error) for e in executions] == [
             ("logs", 1, "validation_error"),
@@ -397,3 +407,28 @@ async def test_worker_records_client_failures_and_continues(api_client, incident
             ("logs", 2, "validation_error"),
         ]
     assert calls == ["logs", "metrics", "metrics", "deployments", "dependencies", "logs"]
+
+
+@pytest.mark.asyncio
+async def test_persistent_tool_failure_produces_partial_report_via_api(
+    api_client, incident_id
+):
+    client, session_factory = api_client
+    investigation_id = client.post(
+        f"/api/v1/incidents/{incident_id}/investigations",
+        headers={"Idempotency-Key": "worker-partial"},
+    ).json()["investigation_id"]
+
+    with session_factory() as session:
+        claim = InvestigationQueue(session).claim_next()
+    await process_claim(
+        session_factory, claim, lambda: TransientFailureClient([], [99]),
+        ToolExecutionPolicy(max_attempts=2, base_delay_seconds=0.001),
+    )
+
+    body = client.get(f"/api/v1/investigations/{investigation_id}").json()
+    assert body["status"] == "PARTIAL_FAILURE"
+    assert body["report_available"] is True
+    assert body["report"]["partial"] is True
+    assert body["report"]["sources_failed"] == {"metrics": "source_error"}
+    assert "metrics" in body["failure_reason"] or "source_error" in body["failure_reason"]

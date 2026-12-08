@@ -17,6 +17,7 @@ from app.investigations.repository import (
 )
 from app.investigations.state import InvestigationState as State
 from app.worker.client import InvestigationToolClient
+from app.worker.report import build_report
 from app.worker.executor import ToolExecutionPolicy, execute_tool
 
 logger = logging.getLogger(__name__)
@@ -170,6 +171,9 @@ async def process_claim(
             if execution.status not in _SUCCESS_STATUSES
         ]
         if failures:
+            repository.save_report(
+                investigation.id, build_report(executions, _TOOL_NAMES, partial=True)
+            )
             repository.transition(
                 investigation.id,
                 State.PARTIAL_FAILURE,
@@ -186,6 +190,9 @@ async def process_claim(
                 return
             state = State.RCA_GENERATION
         if state is State.RCA_GENERATION:
+            repository.save_report(
+                investigation.id, build_report(executions, _TOOL_NAMES, partial=False)
+            )
             repository.transition(investigation.id, State.REPORT_READY)
 
 

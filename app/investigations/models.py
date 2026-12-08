@@ -24,6 +24,7 @@ class Investigation:
     updated_at: datetime
     started_at: datetime | None
     completed_at: datetime | None
+    report: dict[str, Any] | None = None
 
 
 @dataclass(frozen=True)

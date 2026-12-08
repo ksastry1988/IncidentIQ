@@ -374,6 +374,18 @@ The queue worker runs each tool through `app/worker/executor.py`
   skipped when a `PARTIAL_FAILURE` or `RETRYING` investigation is resumed, so
   only failed tools are re-run for partial reports or RCA retries.
 
+### Reports and resumption
+
+The worker runs as its own process (`python -m app.worker --queue`) and drives
+each investigation through planning, evidence retrieval, correlation, RCA
+generation and `REPORT_READY`. State, usage, and tool results are persisted, so
+an investigation whose lease expires (e.g. after a worker restart) is reclaimed
+and resumed without repeating successful tools. When tools keep failing, a
+partial report (`partial: true`, with `sources_succeeded` / `sources_failed`) is
+saved and the investigation moves to `PARTIAL_FAILURE`; `GET
+/api/v1/investigations/{id}` returns the `report`. Apply migration `0005` to add
+the `investigations.report` column.
+
 ## Run with Docker
 
 Build and start the API and PostgreSQL database:
