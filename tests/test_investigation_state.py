@@ -1,4 +1,6 @@
 from datetime import datetime, timezone
+from concurrent.futures import ThreadPoolExecutor
+from threading import Barrier
 from uuid import UUID
 
 import pytest
@@ -12,6 +14,7 @@ from app.investigations.models import InvestigationCreate
 from app.investigations.repository import (
     InvestigationNotFoundError,
     InvestigationRepository,
+    ResourceLimitExceeded,
 )
 from app.investigations.state import (
     ALLOWED_TRANSITIONS,
@@ -151,6 +154,45 @@ def test_unknown_investigation(session_factory):
             repo.transition(UUID(int=1), S.PLANNING)
         with pytest.raises(InvestigationNotFoundError):
             repo.add_usage(UUID(int=1), steps=1)
+
+
+@pytest.mark.parametrize(
+    ("reservation", "limit", "counter"),
+    [
+        ("reserve_step", "max_steps", "step_count"),
+        ("reserve_tool_attempt", "max_tool_calls", "tool_call_count"),
+    ],
+)
+def test_concurrent_budget_reservations_are_atomic(
+    session_factory, incident_id, monkeypatch, reservation, limit, counter
+):
+    with session_factory() as session:
+        investigation, _ = InvestigationRepository(session).create(
+            InvestigationCreate(incident_id, "race", **{limit: 1})
+        )
+
+    barrier = Barrier(2)
+    check = InvestigationRepository._check_time_and_tokens
+
+    def synchronized_check(self, record, now):
+        remaining = check(self, record, now)
+        barrier.wait(timeout=5)
+        return remaining
+
+    monkeypatch.setattr(InvestigationRepository, "_check_time_and_tokens", synchronized_check)
+
+    def reserve():
+        with session_factory() as session:
+            try:
+                getattr(InvestigationRepository(session), reservation)(investigation.id)
+                return "reserved"
+            except ResourceLimitExceeded:
+                return "rejected"
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        assert sorted(pool.map(lambda _: reserve(), range(2))) == ["rejected", "reserved"]
+    with session_factory() as session:
+        assert getattr(InvestigationRepository(session).get(investigation.id), counter) == 1
 
 
 def test_migration_creates_and_drops_investigation_tables(tmp_path):

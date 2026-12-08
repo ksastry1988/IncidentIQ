@@ -2,7 +2,7 @@ from datetime import datetime, timezone
 from typing import Any
 from uuid import UUID
 
-from sqlalchemy import select
+from sqlalchemy import select, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
@@ -25,6 +25,10 @@ from app.investigations.state import (
 
 
 class InvestigationNotFoundError(Exception):
+    pass
+
+
+class ResourceLimitExceeded(Exception):
     pass
 
 
@@ -128,6 +132,81 @@ class InvestigationRepository:
         self._session.commit()
         self._session.refresh(record)
         return record.to_investigation()
+
+    def _check_time_and_tokens(self, record, now: datetime) -> float:
+        remaining_seconds = float(record.max_duration_seconds)
+        if record.started_at is not None:
+            started_at = record.started_at
+            if started_at.tzinfo is None:
+                started_at = started_at.replace(tzinfo=timezone.utc)
+            remaining_seconds -= (now - started_at).total_seconds()
+            if remaining_seconds <= 0:
+                raise ResourceLimitExceeded(
+                    f"Resource budget exceeded: max_duration_seconds "
+                    f"({record.max_duration_seconds})"
+                )
+        if record.tokens_used >= record.max_tokens:
+            raise ResourceLimitExceeded(
+                f"Resource budget exceeded: max_tokens ({record.max_tokens})"
+            )
+        return remaining_seconds
+
+    def check_budget(self, investigation_id: UUID) -> float:
+        return self._check_time_and_tokens(
+            self._require(investigation_id), datetime.now(timezone.utc)
+        )
+
+    def reserve_step(
+        self, investigation_id: UUID, now: datetime | None = None
+    ) -> Investigation:
+        """Check workflow budgets and persist one stage step before it starts."""
+        record = self._require(investigation_id)
+        now = now or datetime.now(timezone.utc)
+        self._check_time_and_tokens(record, now)
+        result = self._session.execute(
+            update(InvestigationRecord)
+            .where(
+                InvestigationRecord.id == investigation_id,
+                InvestigationRecord.step_count < InvestigationRecord.max_steps,
+            )
+            .values(
+                step_count=InvestigationRecord.step_count + 1,
+                updated_at=now,
+            )
+        )
+        if result.rowcount != 1:
+            raise ResourceLimitExceeded(
+                f"Resource budget exceeded: max_steps ({record.max_steps})"
+            )
+        self._session.commit()
+        self._session.refresh(record)
+        return record.to_investigation()
+
+    def reserve_tool_attempt(
+        self, investigation_id: UUID, now: datetime | None = None
+    ) -> float:
+        """Check call budgets and persist usage before a tool attempt starts."""
+        record = self._require(investigation_id)
+        now = now or datetime.now(timezone.utc)
+        remaining_seconds = self._check_time_and_tokens(record, now)
+        result = self._session.execute(
+            update(InvestigationRecord)
+            .where(
+                InvestigationRecord.id == investigation_id,
+                InvestigationRecord.tool_call_count < InvestigationRecord.max_tool_calls,
+            )
+            .values(
+                tool_call_count=InvestigationRecord.tool_call_count + 1,
+                updated_at=now,
+            )
+        )
+        if result.rowcount != 1:
+            raise ResourceLimitExceeded(
+                f"Resource budget exceeded: max_tool_calls ({record.max_tool_calls})"
+            )
+        self._session.commit()
+        self._session.refresh(record)
+        return remaining_seconds
 
     def record_tool_execution(
         self,

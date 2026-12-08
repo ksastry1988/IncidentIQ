@@ -4,8 +4,8 @@ from datetime import datetime
 from typing import Annotated
 from uuid import UUID
 
-from fastapi import APIRouter, Header, HTTPException, Response, status
-from pydantic import BaseModel
+from fastapi import APIRouter, Body, Header, HTTPException, Response, status
+from pydantic import BaseModel, Field
 from sqlalchemy.exc import SQLAlchemyError
 
 from app.api.incidents import get_incident_or_raise
@@ -20,6 +20,13 @@ incident_router = APIRouter(prefix="/api/v1/incidents", tags=["investigations"])
 router = APIRouter(prefix="/api/v1/investigations", tags=["investigations"])
 
 _SUCCESS_STATUSES = {"SUCCEEDED", "SUCCESS"}
+
+
+class InvestigationBudgets(BaseModel):
+    max_steps: int = Field(default=20, gt=0)
+    max_tool_calls: int = Field(default=50, gt=0)
+    max_tokens: int = Field(default=100_000, gt=0)
+    max_duration_seconds: int = Field(default=300, gt=0)
 
 
 class InvestigationCreateResponse(BaseModel):
@@ -67,13 +74,21 @@ def start_investigation(
     idempotency_key: Annotated[
         str, Header(alias="Idempotency-Key", min_length=1, max_length=255)
     ],
+    budgets: InvestigationBudgets = Body(default=InvestigationBudgets()),
 ) -> InvestigationCreateResponse:
     get_incident_or_raise(session, incident_id)
     # Scope keys per incident; the stored key is a fixed-length digest.
     scoped_key = hashlib.sha256(f"{incident_id}:{idempotency_key}".encode()).hexdigest()
     try:
         investigation, created = InvestigationRepository(session).create(
-            InvestigationCreate(incident_id=incident_id, idempotency_key=scoped_key)
+            InvestigationCreate(
+                incident_id=incident_id,
+                idempotency_key=scoped_key,
+                max_steps=budgets.max_steps,
+                max_tool_calls=budgets.max_tool_calls,
+                max_tokens=budgets.max_tokens,
+                max_duration_seconds=budgets.max_duration_seconds,
+            )
         )
     except SQLAlchemyError:
         logger.exception("Investigation creation failed due to a database error")

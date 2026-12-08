@@ -11,7 +11,10 @@ from app.config import get_settings
 from app.db.session import create_database_engine, create_session_factory
 from app.incidents.repository import IncidentRepository
 from app.investigations.queue import DEFAULT_LEASE_SECONDS, InvestigationQueue, QueueClaim
-from app.investigations.repository import InvestigationRepository
+from app.investigations.repository import (
+    InvestigationRepository,
+    ResourceLimitExceeded,
+)
 from app.investigations.state import InvestigationState as State
 from app.worker.client import InvestigationToolClient
 from app.worker.executor import ToolExecutionPolicy, execute_tool
@@ -64,64 +67,97 @@ async def process_claim(
         )
         state = investigation.state
         if state is State.INITIALIZED:
-            repository.transition(investigation.id, State.PLANNING)
+            if not _enter_step(repository, investigation.id, State.PLANNING):
+                return
             state = State.PLANNING
         if state is State.PLANNING:
-            repository.transition(investigation.id, State.EVIDENCE_RETRIEVAL)
+            if not _enter_step(repository, investigation.id, State.EVIDENCE_RETRIEVAL):
+                return
             state = State.EVIDENCE_RETRIEVAL
         elif state in (State.RETRYING, State.PARTIAL_FAILURE):
             if state is State.PARTIAL_FAILURE:
                 repository.transition(investigation.id, State.RETRYING)
-            repository.transition(investigation.id, State.EVIDENCE_RETRIEVAL)
+            if not _enter_step(repository, investigation.id, State.EVIDENCE_RETRIEVAL):
+                return
             state = State.EVIDENCE_RETRIEVAL
         elif state in (State.REPORT_READY, State.FAILED):
+            return
+
+        try:
+            remaining_seconds = repository.check_budget(investigation.id)
+        except ResourceLimitExceeded as exc:
+            repository.transition(investigation.id, State.FAILED, str(exc))
             return
 
     detected_at = incident.detected_at
     if detected_at.tzinfo is None:
         detected_at = detected_at.replace(tzinfo=timezone.utc)
     start, end = detected_at - _WINDOW, detected_at + _WINDOW
-    async with client_factory() as client:
-        for name in _TOOL_NAMES:
-            if name in completed_tools:
-                continue
-            arguments: dict[str, Any] = {
-                "service": incident.service,
-                "environment": incident.environment,
-            }
-            if name != "dependencies":
-                arguments.update(start=start.isoformat(), end=end.isoformat())
+    deadline = None
+    try:
+        with anyio.fail_after(remaining_seconds) as deadline:
+            async with client_factory() as client:
+                for name in _TOOL_NAMES:
+                    if name in completed_tools:
+                        continue
+                    arguments: dict[str, Any] = {
+                        "service": incident.service,
+                        "environment": incident.environment,
+                    }
+                    if name != "dependencies":
+                        arguments.update(start=start.isoformat(), end=end.isoformat())
 
-            def record(
-                attempt: int, envelope: Any, error: str | None, name: str = name,
-                arguments: dict[str, Any] = arguments,
-            ) -> None:
-                with session_factory() as session:
-                    repository = InvestigationRepository(session)
-                    repository.record_tool_execution(
-                        claim.investigation_id,
+                    def record(
+                        attempt: int, envelope: Any, error: str | None, name: str = name,
+                        arguments: dict[str, Any] = arguments,
+                    ) -> None:
+                        with session_factory() as session:
+                            repository = InvestigationRepository(session)
+                            repository.record_tool_execution(
+                                claim.investigation_id,
+                                name,
+                                arguments,
+                                "FAILED" if error else "SUCCEEDED",
+                                attempt=attempt,
+                                result=None if error else envelope.model_dump(mode="json"),
+                                error=error,
+                            )
+
+                    def reserve_attempt() -> float:
+                        with session_factory() as session:
+                            return InvestigationRepository(session).reserve_tool_attempt(
+                                claim.investigation_id
+                            )
+
+                    await execute_tool(
                         name,
-                        arguments,
-                        "FAILED" if error else "SUCCEEDED",
-                        attempt=attempt,
-                        result=None if error else envelope.model_dump(mode="json"),
-                        error=error,
+                        lambda name=name, arguments=arguments: getattr(client, name)(**arguments),
+                        policy,
+                        first_attempt=attempts[name],
+                        record=record,
+                        before_attempt=reserve_attempt,
                     )
-                    repository.add_usage(
-                        claim.investigation_id, steps=1, tool_calls=1
-                    )
-
-            await execute_tool(
-                name,
-                lambda name=name, arguments=arguments: getattr(client, name)(**arguments),
-                policy,
-                first_attempt=attempts[name],
-                record=record,
-            )
+    except TimeoutError:
+        if deadline is None or not deadline.cancel_called:
+            raise
+        _fail_budget(
+            session_factory, claim.investigation_id,
+            f"Resource budget exceeded: max_duration_seconds "
+            f"({investigation.max_duration_seconds})",
+        )
+        return
+    except ResourceLimitExceeded as exc:
+        _fail_budget(session_factory, claim.investigation_id, str(exc))
+        return
 
     with session_factory() as session:
         repository = InvestigationRepository(session)
         investigation = repository.get(claim.investigation_id)
+        try:
+            repository.check_budget(investigation.id)
+        except ResourceLimitExceeded as exc:
+            repository.transition(investigation.id, State.FAILED, str(exc))
+            return
         executions = repository.list_tool_executions(claim.investigation_id)
         latest_execution = {
             execution.tool_name: execution
@@ -142,11 +178,25 @@ async def process_claim(
             return
         state = investigation.state
         if state is State.EVIDENCE_RETRIEVAL:
-            state = repository.transition(investigation.id, State.CORRELATION).state
+            if not _enter_step(repository, investigation.id, State.CORRELATION):
+                return
+            state = State.CORRELATION
         if state is State.CORRELATION:
-            state = repository.transition(investigation.id, State.RCA_GENERATION).state
+            if not _enter_step(repository, investigation.id, State.RCA_GENERATION):
+                return
+            state = State.RCA_GENERATION
         if state is State.RCA_GENERATION:
             repository.transition(investigation.id, State.REPORT_READY)
+
+
+def _fail_budget(
+    session_factory: sessionmaker[Session], investigation_id: UUID, reason: str
+) -> None:
+    with session_factory() as session:
+        repository = InvestigationRepository(session)
+        investigation = repository.get(investigation_id)
+        if investigation.state not in (State.FAILED, State.REPORT_READY):
+            repository.transition(investigation_id, State.FAILED, reason)
 
 
 def _claim(session_factory: sessionmaker[Session]) -> QueueClaim | None:
@@ -180,6 +230,20 @@ async def _process_with_lease(
         finally:
             task_group.cancel_scope.cancel()
     return _acknowledge(session_factory, claim)
+
+
+def _enter_step(
+    repository: InvestigationRepository,
+    investigation_id: UUID,
+    target: State,
+) -> bool:
+    try:
+        repository.reserve_step(investigation_id)
+    except ResourceLimitExceeded as exc:
+        repository.transition(investigation_id, State.FAILED, str(exc))
+        return False
+    repository.transition(investigation_id, target)
+    return True
 
 
 async def _heartbeat(

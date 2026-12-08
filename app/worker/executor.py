@@ -48,6 +48,7 @@ class ToolOutcome:
 
 
 AttemptRecorder = Callable[[int, Any, str | None], None]
+AttemptGuard = Callable[[], float]
 
 
 async def execute_tool(
@@ -57,11 +58,14 @@ async def execute_tool(
     *,
     first_attempt: int = 1,
     record: AttemptRecorder | None = None,
+    before_attempt: AttemptGuard | None = None,
 ) -> ToolOutcome:
     """Run `call` with timeout and retries; `record(attempt, envelope, error)` persists each attempt."""
     attempt = first_attempt
     timeout = policy.timeout_for(tool)
     while True:
+        if before_attempt is not None:
+            before_attempt()
         envelope: Any = None
         error: str | None = None
         try:
