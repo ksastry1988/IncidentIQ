@@ -92,6 +92,7 @@ class InvestigationRecord(Base):
     completed_at: Mapped[datetime | None] = mapped_column(
         DateTime(timezone=True), nullable=True
     )
+    report: Mapped[dict[str, Any] | None] = mapped_column(JSON, nullable=True)
 
     def to_investigation(self) -> Investigation:
         return Investigation(
@@ -111,6 +112,7 @@ class InvestigationRecord(Base):
             updated_at=self.updated_at,
             started_at=self.started_at,
             completed_at=self.completed_at,
+            report=self.report,
         )
 
 
