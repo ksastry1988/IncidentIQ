@@ -1,0 +1,56 @@
+name: PR tests and coverage
+
+on:
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout PR
+        uses: actions/checkout@v4
+        with:
+          path: pr
+
+      - name: Checkout base
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.base.sha }}
+          path: base
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: pr/pyproject.toml
+
+      - name: Run tests with coverage (PR)
+        working-directory: pr
+        run: |
+          pip install -e '.[dev]'
+          python -m pytest --cov=app --cov-report=term-missing --cov-report=json:coverage.json
+
+      - name: Measure base coverage
+        working-directory: base
+        run: |
+          python -m pytest --cov=app --cov-report=json:coverage.json || true
+
+      - name: Enforce coverage does not decrease
+        run: |
+          python - <<'EOF'
+          import json, os, sys
+
+          def pct(path):
+              if not os.path.exists(path):
+                  return 0.0
+              return json.load(open(path))["totals"]["percent_covered"]
+
+          pr, base = pct("pr/coverage.json"), pct("base/coverage.json")
+          print(f"Base coverage: {base:.2f}%  PR coverage: {pr:.2f}%")
+          if round(pr, 2) < round(base, 2):
+              sys.exit(f"Coverage decreased by {base - pr:.2f} points")
+          EOF
