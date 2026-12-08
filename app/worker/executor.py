@@ -65,7 +65,7 @@ async def execute_tool(
     timeout = policy.timeout_for(tool)
     while True:
         if before_attempt is not None:
-            timeout = min(timeout, before_attempt())
+            before_attempt()
         envelope: Any = None
         error: str | None = None
         try:

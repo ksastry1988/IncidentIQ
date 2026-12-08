@@ -151,6 +151,11 @@ class InvestigationRepository:
             )
         return remaining_seconds
 
+    def check_budget(self, investigation_id: UUID) -> float:
+        return self._check_time_and_tokens(
+            self._require(investigation_id), datetime.now(timezone.utc)
+        )
+
     def reserve_step(
         self, investigation_id: UUID, now: datetime | None = None
     ) -> Investigation:

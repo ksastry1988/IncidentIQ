@@ -6,7 +6,7 @@ from uuid import UUID
 import pytest
 from mcp import types
 
-from app.db.models import InvestigationQueueRecord
+from app.db.models import InvestigationQueueRecord, InvestigationRecord
 from app.investigations.queue import InvestigationQueue
 from app.investigations.repository import InvestigationRepository
 from app.investigations.state import InvestigationState
@@ -243,6 +243,105 @@ async def test_worker_checks_tool_call_budget_before_retry(api_client, incident_
         ("logs", 1),
         ("metrics", 1),
     ]
+
+
+@pytest.mark.parametrize("phase", ["initialization", "cleanup", "backoff", "final_tool"])
+@pytest.mark.asyncio
+async def test_investigation_deadline_covers_client_and_retries(api_client, incident_id, phase):
+    client, session_factory = api_client
+    response = client.post(
+        f"/api/v1/incidents/{incident_id}/investigations",
+        headers={"Idempotency-Key": f"deadline-{phase}"},
+        json={"max_duration_seconds": 1},
+    )
+    investigation_id = UUID(response.json()["investigation_id"])
+    calls = []
+
+    class Client(FakeClient):
+        async def __aenter__(self):
+            if phase == "initialization":
+                await asyncio.sleep(2)
+            return self
+
+        async def __aexit__(self, *exc):
+            if phase == "cleanup":
+                await asyncio.sleep(2)
+
+        async def _call(self, tool, arguments):
+            calls.append((tool, arguments))
+            if phase == "backoff":
+                raise ToolCallError(tool, "source_error")
+            if phase == "final_tool" and tool == "dependencies":
+                await asyncio.sleep(2)
+            return FakeEnvelope()
+
+    with session_factory() as session:
+        repository = InvestigationRepository(session)
+        repository.transition(investigation_id, InvestigationState.PLANNING)
+        repository.transition(investigation_id, InvestigationState.EVIDENCE_RETRIEVAL)
+        record = session.get(InvestigationRecord, investigation_id)
+        record.started_at = datetime.now(timezone.utc) - timedelta(seconds=0.6)
+        session.commit()
+        claim = InvestigationQueue(session).claim_next()
+
+    await asyncio.wait_for(
+        process_claim(
+            session_factory, claim, lambda: Client(calls, [False]),
+            ToolExecutionPolicy(base_delay_seconds=2, max_attempts=1 if phase == "final_tool" else 3),
+        ),
+        timeout=1.5,
+    )
+    with session_factory() as session:
+        repository = InvestigationRepository(session)
+        investigation = repository.get(investigation_id)
+        executions = repository.list_tool_executions(investigation_id)
+    assert investigation.state is InvestigationState.FAILED
+    assert "max_duration_seconds" in investigation.failure_reason
+    if phase == "backoff":
+        assert [tool for tool, _ in calls] == ["logs"]
+        assert len(executions) == 1
+    if phase == "final_tool":
+        assert [tool for tool, _ in calls] == list(("logs", "metrics", "deployments", "dependencies"))
+        assert len(executions) == 3
+
+
+@pytest.mark.parametrize("exhausted", ["duration", "tokens", None])
+@pytest.mark.asyncio
+async def test_resumed_rca_checks_budget_without_reserving_step(api_client, incident_id, exhausted):
+    client, session_factory = api_client
+    response = client.post(
+        f"/api/v1/incidents/{incident_id}/investigations",
+        headers={"Idempotency-Key": f"resume-rca-{exhausted}"},
+        json={"max_duration_seconds": 10, "max_tokens": 1},
+    )
+    investigation_id = UUID(response.json()["investigation_id"])
+    with session_factory() as session:
+        repository = InvestigationRepository(session)
+        for state in (
+            InvestigationState.PLANNING, InvestigationState.EVIDENCE_RETRIEVAL,
+            InvestigationState.CORRELATION, InvestigationState.RCA_GENERATION,
+        ):
+            repository.transition(investigation_id, state)
+        repository.add_usage(investigation_id, steps=4, tokens=1 if exhausted == "tokens" else 0)
+        for name in ("logs", "metrics", "deployments", "dependencies"):
+            repository.record_tool_execution(investigation_id, name, {}, "SUCCEEDED", result={})
+        if exhausted == "duration":
+            record = session.get(InvestigationRecord, investigation_id)
+            record.started_at = datetime.now(timezone.utc) - timedelta(seconds=11)
+            session.commit()
+        claim = InvestigationQueue(session).claim_next()
+
+    calls = []
+    await process_claim(session_factory, claim, lambda: FakeClient(calls, [False]))
+    with session_factory() as session:
+        investigation = InvestigationRepository(session).get(investigation_id)
+    assert calls == []
+    assert investigation.step_count == 4
+    if exhausted:
+        assert investigation.state is InvestigationState.FAILED
+        assert ("max_tokens" if exhausted == "tokens" else "max_duration_seconds") in investigation.failure_reason
+    else:
+        assert investigation.state is InvestigationState.REPORT_READY
 
 
 @pytest.mark.asyncio
