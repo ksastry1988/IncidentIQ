@@ -65,6 +65,20 @@ def test_attributes_default_empty():
     assert Evidence.model_validate(data).attributes == {}
 
 
+@pytest.mark.parametrize("attributes", [None, {}, {"level": "ERROR"}])
+def test_build_attributes(attributes):
+    kwargs = {k: v for k, v in _data().items() if k not in ("evidence_id", "attributes")}
+    assert Evidence.build(**kwargs, attributes=attributes).attributes == ({} if attributes is None else attributes)
+    assert Evidence.build(**kwargs).attributes == {}
+
+
+@pytest.mark.parametrize("attributes", [[], "", False, 0])
+def test_build_rejects_invalid_falsy_attributes(attributes):
+    kwargs = {k: v for k, v in _data().items() if k not in ("evidence_id", "attributes")}
+    with pytest.raises(ValidationError, match="attributes"):
+        Evidence.build(**kwargs, attributes=attributes)
+
+
 def test_evidence_ids_stable_and_unique():
     kwargs = {k: v for k, v in _data().items() if k != "evidence_id"}
     kwargs["source_type"] = SourceType.LOG

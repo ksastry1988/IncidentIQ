@@ -61,5 +61,5 @@ class Evidence(BaseModel):
             timestamp=timestamp,
             description=description,
             source_reference=source_reference,
-            attributes=attributes or {},
+            attributes={} if attributes is None else attributes,
         )
