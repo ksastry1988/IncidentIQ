@@ -1,7 +1,9 @@
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, field
 from datetime import datetime
+from math import isfinite
 from typing import Any
+from urllib.parse import quote
 from uuid import UUID
 
 from pydantic import AwareDatetime, BaseModel, ConfigDict, TypeAdapter, ValidationError
@@ -34,7 +36,8 @@ class DependencyNormalizationResult:
 
 
 def make_dependency_reference(upstream: str, downstream: str, check_id: str) -> str:
-    return f"{DEPENDENCY_REFERENCE_PREFIX}/{upstream}/{downstream}/{check_id}"
+    components = (upstream, downstream, check_id)
+    return f"{DEPENDENCY_REFERENCE_PREFIX}/" + "/".join(quote(part, safe="") for part in components)
 
 
 def _text(raw: Mapping[str, Any], *keys: str) -> str:
@@ -68,13 +71,17 @@ def _normalize_one(incident_id: UUID, raw: Mapping[str, Any]) -> Evidence:
         status = "unknown"
 
     timeout_ms = raw.get("timeout_ms")
-    if isinstance(timeout_ms, bool) or not isinstance(timeout_ms, (int, float)) or timeout_ms < 0:
+    if (isinstance(timeout_ms, bool) or not isinstance(timeout_ms, (int, float))
+            or timeout_ms < 0 or (isinstance(timeout_ms, float) and not isfinite(timeout_ms))):
         timeout_ms = None
     error = _optional_text(raw, "error")
 
     description = f"{upstream} -> {downstream} dependency is {status}"
     if status == "timeout" and timeout_ms is not None:
-        description += f" (timed out after {timeout_ms:g}ms)"
+        try:
+            description += f" (timed out after {timeout_ms:g}ms)"
+        except OverflowError:
+            raise ValueError("invalid 'timeout_ms': value is too large") from None
     if error:
         description += f": {error}"
 

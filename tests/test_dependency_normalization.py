@@ -41,6 +41,42 @@ def test_provenance_and_incident_preserved():
     assert normalize_dependencies(INCIDENT, [_raw()]).evidence[0].evidence_id == ev.evidence_id
 
 
+def test_reference_components_are_encoded_separately():
+    result = normalize_dependencies(INCIDENT, [
+        _raw(downstream_service="payments/blue"),
+        _raw(downstream_service="payments", check_id="blue/chk-1"),
+        _raw(downstream_service="payments%2Fblue"),
+        _raw(upstream_service="checkout/edge"),
+    ])
+    assert not result.malformed
+    assert len({ev.source_reference for ev in result.evidence}) == 4
+    assert len({ev.evidence_id for ev in result.evidence}) == 4
+    assert result.evidence[0].source_reference == "dependencies/checkout/payments%2Fblue/chk-1"
+    assert result.evidence[2].source_reference == "dependencies/checkout/payments%252Fblue/chk-1"
+    assert result.evidence[3].source_reference == "dependencies/checkout%2Fedge/payments/chk-1"
+
+
+@pytest.mark.parametrize("timeout_ms", [float("nan"), float("inf"), float("-inf")])
+def test_non_finite_timeout_is_missing(timeout_ms):
+    result = normalize_dependencies(INCIDENT, [_raw(status="timeout", timeout_ms=timeout_ms)])
+    assert not result.malformed
+    assert result.evidence[0].attributes["timeout_ms"] is None
+    assert "timed out after" not in result.evidence[0].description
+
+
+def test_oversized_timeout_is_reported_without_aborting_batch():
+    result = normalize_dependencies(INCIDENT, [
+        _raw(status="timeout", timeout_ms=10**400),
+        _raw(check_id="valid", status="timeout", timeout_ms=0),
+    ])
+    assert len(result.malformed) == 1
+    assert result.malformed[0].index == 0
+    assert result.malformed[0].check_id == "chk-1"
+    assert "timeout_ms" in result.malformed[0].reason
+    assert len(result.evidence) == 1
+    assert "0ms" in result.evidence[0].description
+
+
 @pytest.mark.parametrize("status", ["weird", None, 5])
 def test_unknown_status_handled(status):
     ev = normalize_dependencies(INCIDENT, [_raw(status=status, timeout_ms=-1)]).evidence[0]
