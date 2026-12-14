@@ -1,6 +1,8 @@
 from datetime import datetime, timedelta, timezone
 from uuid import uuid4
 
+import pytest
+
 from app.evidence.correlation import CorrelationConfig, CorrelationType, correlate
 from app.evidence.dependencies import normalize_dependencies
 from app.evidence.deployments import normalize_deployments
@@ -89,3 +91,68 @@ def test_originals_unchanged():
     snapshot = [e.model_copy(deep=True) for e in evidence]
     correlate(evidence)
     assert evidence == snapshot
+
+
+@pytest.mark.parametrize("status", ["timeout", "failing"])
+def test_dependency_events_are_isolated_by_incident(status):
+    first, second = _deps(status, 0, 5)
+    other_incident = uuid4()
+    assert correlate([first, second.model_copy(update={"incident_id": other_incident})]) == []
+
+    other_first, other_second = [
+        e.model_copy(update={"incident_id": other_incident, "evidence_id": f"other-{e.evidence_id}"})
+        for e in (first, second)
+    ]
+    correlations = correlate([first, other_first, second, other_second])
+    assert {c.incident_id for c in correlations} == {INCIDENT, other_incident}
+    for corr in correlations:
+        expected = (first, second) if corr.incident_id == INCIDENT else (other_first, other_second)
+        assert set(corr.evidence_ids) == {e.evidence_id for e in expected}
+
+
+def test_metric_correlations_are_isolated_by_incident():
+    other_incident = uuid4()
+    latency = _metrics(_metric("checkout", "p95_latency_ms", 100, 0),
+                       _metric("checkout", "p95_latency_ms", 400, 10))
+    deploy = _deploy(10)[0]
+    assert correlate(latency + [deploy.model_copy(update={"incident_id": other_incident})]) == []
+    assert correlate([latency[0], latency[1].model_copy(update={"incident_id": other_incident}), deploy]) == []
+
+    volume = _metrics(_metric("checkout", "request_volume", 100, 0),
+                      _metric("checkout", "request_volume", 300, 5),
+                      _metric("checkout", "cpu_percent", 97, 6))
+    assert correlate(volume[:2] + [volume[2].model_copy(update={"incident_id": other_incident})]) == []
+    assert correlate([volume[0], volume[1].model_copy(update={"incident_id": other_incident}), volume[2]]) == []
+
+
+def test_latency_window_includes_baseline():
+    metrics = _metrics(_metric("checkout", "p95_latency_ms", 100, 0),
+                       _metric("checkout", "p95_latency_ms", 400, 60))
+    evidence = metrics + _deploy(60)
+    assert correlate(evidence) == []
+    assert _types(evidence, window=timedelta(minutes=60)) == [CorrelationType.LATENCY_NEAR_DEPLOYMENT]
+
+
+def test_cpu_window_includes_baseline():
+    evidence = _metrics(_metric("checkout", "request_volume", 100, 0),
+                        _metric("checkout", "request_volume", 300, 60),
+                        _metric("checkout", "cpu_percent", 97, 60))
+    assert correlate(evidence) == []
+    assert _types(evidence, window=timedelta(minutes=60)) == [CorrelationType.CPU_SATURATION_WITH_LOAD]
+
+
+@pytest.mark.parametrize("status", ["timeout", "failing"])
+def test_duplicate_dependency_events_do_not_count_twice(status):
+    first, second = _deps(status, 0, 5)
+    assert correlate([first, first]) == []
+    (corr,) = correlate([first, first, second])
+    assert set(corr.evidence_ids) == {first.evidence_id, second.evidence_id}
+    assert corr.description.startswith("2 ")
+
+
+@pytest.mark.parametrize("status", ["timeout", "failing"])
+def test_dependency_clusters_retain_overlapping_events(status):
+    evidence = _deps(status, 0, 14, 16, 18)
+    (corr,) = correlate(evidence, CorrelationConfig(min_dependency_events=3))
+    assert set(corr.evidence_ids) == {e.evidence_id for e in evidence[1:]}
+    assert corr.window_end - corr.window_start <= timedelta(minutes=15)
