@@ -386,6 +386,18 @@ saved and the investigation moves to `PARTIAL_FAILURE`; `GET
 /api/v1/investigations/{id}` returns the `report`. Apply migration `0005` to add
 the `investigations.report` column.
 
+### RCA report schema
+
+`app.rca` defines the structured RCA report (`RCAReport`) and
+`validate_rca_report(payload)`. Required: `summary`, `affected_services`,
+`hypotheses` (unique contiguous `rank`, qualitative `confidence` of
+`LOW`/`MEDIUM`/`HIGH`, `supporting_evidence_ids`), `contradicting_evidence`,
+`missing_evidence`, `next_steps`, and `partial_investigation`
+(with `unavailable_sources`, which requires it to be true). `observations` are
+kept separate from `hypotheses`, and a hypothesis can only have status
+`CONFIRMED_ROOT_CAUSE` when it carries `verification_evidence_ids`. Malformed
+payloads raise `RCAValidationError` listing each problem as `field: message`.
+
 ## Run with Docker
 
 Build and start the API and PostgreSQL database:
